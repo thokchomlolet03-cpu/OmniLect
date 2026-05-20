@@ -1,9 +1,13 @@
 package com.lolet.omnilect.playback
 
 import android.content.Context
+import android.os.Looper
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.PlayerMessage
+import com.lolet.omnilect.data.model.CompositionSegment
 import com.lolet.omnilect.data.model.MediaComposition
 import com.lolet.omnilect.data.model.ParametricVocalAudioEffects
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +22,10 @@ import kotlin.math.pow
 
 /**
  * Manages the synchronization between the video player and AI-dubbed vocal chunks.
- * Implements an O(1) memory consumption paradigm by loading vocal chunks on-demand.
+ * 
+ * Optimized via Blueprint A: Event-Driven Reactive Sync Architecture.
+ * This refactor eliminates high-frequency polling in favor of ExoPlayer's native
+ * background thread scheduling mechanism (PlayerMessage).
  */
 class TimelineSyncManager(
     private val context: Context,
@@ -26,10 +33,12 @@ class TimelineSyncManager(
     private val composition: MediaComposition
 ) {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var syncJob: Job? = null
     
     // Coroutine job for active volume ducking/fading
     private var duckingJob: Job? = null
+
+    // Track scheduled messages to cancel them on seek or release
+    private val scheduledMessages = mutableListOf<PlayerMessage>()
 
     // Secondary player channel for localized vocal audio chunks
     private val vocalPlayer = ExoPlayer.Builder(context).build().apply {
@@ -43,7 +52,7 @@ class TimelineSyncManager(
 
     init {
         setupVocalPlayerListener()
-        startSyncLoop()
+        scheduleTimelineMessages()
     }
 
     private fun setupVocalPlayerListener() {
@@ -68,12 +77,82 @@ class TimelineSyncManager(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    // Once vocal audio finishes, restore main player playback speed
+                    // Once vocal audio finishes, restore main player playback speed and resume
                     videoPlayer.setPlaybackSpeed(1.0f)
                     videoPlayer.play()
                 }
             }
         })
+    }
+
+    /**
+     * Schedules PlayerMessages for all timeline events based on the composition.
+     * Replaces the high-frequency polling loop with native background callbacks.
+     */
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun scheduleTimelineMessages() {
+        cancelAllMessages()
+        val segments = composition.compositionPlaylist
+        val currentPos = videoPlayer.currentPosition
+
+        segments.forEachIndexed { index, segment ->
+            val action = segment.elasticPlayerDirectives.timelineAction
+            
+            // NORMAL_SYNC/PAD_EMPTY triggers at the start boundary
+            // FREEZE_HOLD triggers at the end boundary
+            val triggerTime = if (action == "FREEZE_HOLD") {
+                segment.physicalMediaBounds.endMs
+            } else {
+                segment.physicalMediaBounds.startMs
+            }
+
+            // Only schedule messages for future events relative to current head
+            if (triggerTime >= currentPos) {
+                val message = videoPlayer.createMessage { _, _ ->
+                    handleTimelineEvent(index, segment)
+                }
+                message.setPosition(triggerTime)
+                message.setLooper(Looper.getMainLooper())
+                message.setDeleteAfterDelivery(true)
+                message.send()
+                scheduledMessages.add(message)
+            }
+        }
+    }
+
+    /**
+     * Reactively handles timeline events triggered by PlayerMessages.
+     */
+    private fun handleTimelineEvent(index: Int, segment: CompositionSegment) {
+        lastTriggeredSegmentIndex = index
+        currentSegmentEffects = segment.parametricVocalAudioEffects
+        
+        when (segment.elasticPlayerDirectives.timelineAction) {
+            "FREEZE_HOLD" -> handleFreezeHold(segment.vocalAssetLocalPath)
+            "NORMAL_SYNC", "PAD_EMPTY" -> playParallelVocal(segment.vocalAssetLocalPath)
+        }
+    }
+
+    /**
+     * Cancels all pending PlayerMessages to prevent stale execution.
+     */
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun cancelAllMessages() {
+        scheduledMessages.forEach { it.cancel() }
+        scheduledMessages.clear()
+    }
+
+    /**
+     * Resets the sync state and reschedules messages, typically after a user-initiated seek.
+     */
+    fun resetSync() {
+        lastTriggeredSegmentIndex = -1
+        vocalPlayer.stop()
+        videoPlayer.setPlaybackSpeed(1.0f)
+        fadeVideoVolume(1.0f, 0)
+        
+        // Re-establish the event-driven schedule from the new position
+        scheduleTimelineMessages()
     }
 
     /**
@@ -83,7 +162,6 @@ class TimelineSyncManager(
     private fun fadeVideoVolume(target: Float, durationMs: Int) {
         duckingJob?.cancel()
         
-        // If duration is effectively 0, apply immediately
         if (durationMs <= 0) {
             videoPlayer.volume = target
             return
@@ -99,63 +177,9 @@ class TimelineSyncManager(
                 
                 val progress = elapsed.toFloat() / durationMs
                 videoPlayer.volume = startVolume + (target - startVolume) * progress
-                delay(16) // ~60fps refresh for smooth envelope
+                delay(16) // Smooth envelope update
             }
             videoPlayer.volume = target
-        }
-    }
-
-    /**
-     * High-frequency monitoring loop (16ms / ~60fps) to sample player position.
-     */
-    private fun startSyncLoop() {
-        syncJob = scope.launch {
-            while (isActive) {
-                val currentPos = videoPlayer.currentPosition
-                syncTimeline(currentPos)
-                delay(16)
-            }
-        }
-    }
-
-    /**
-     * Resets the sync state, typically after a user-initiated seek.
-     */
-    fun resetSync() {
-        lastTriggeredSegmentIndex = -1
-        vocalPlayer.stop()
-        videoPlayer.setPlaybackSpeed(1.0f)
-        fadeVideoVolume(1.0f, 0)
-    }
-
-    /**
-     * Logic to handle segment boundaries and elastic player directives.
-     */
-    private fun syncTimeline(position: Long) {
-        val segments = composition.compositionPlaylist
-        
-        for (index in segments.indices) {
-            val segment = segments[index]
-            val bounds = segment.physicalMediaBounds
-            
-            // 1. Handle START boundaries for parallel playback (NORMAL_SYNC, PAD_EMPTY)
-            if (index != lastTriggeredSegmentIndex && position >= bounds.startMs && position < bounds.startMs + 100) {
-                val action = segment.elasticPlayerDirectives.timelineAction
-                if (action == "NORMAL_SYNC" || action == "PAD_EMPTY") {
-                    lastTriggeredSegmentIndex = index
-                    currentSegmentEffects = segment.parametricVocalAudioEffects
-                    playParallelVocal(segment.vocalAssetLocalPath)
-                }
-            }
-
-            // 2. Handle END boundaries for FREEZE_HOLD
-            if (index != lastTriggeredSegmentIndex && position >= bounds.endMs && position < bounds.endMs + 100) {
-                if (segment.elasticPlayerDirectives.timelineAction == "FREEZE_HOLD") {
-                    lastTriggeredSegmentIndex = index
-                    currentSegmentEffects = segment.parametricVocalAudioEffects
-                    handleFreezeHold(segment.vocalAssetLocalPath)
-                }
-            }
         }
     }
 
@@ -173,11 +197,7 @@ class TimelineSyncManager(
      * Executes the FREEZE_HOLD directive: pauses video and plays localized audio.
      */
     private fun handleFreezeHold(vocalPath: String) {
-        // Dynamic playback adjustment: pause rendering stream
         videoPlayer.pause()
-
-        // Prepare and play the secondary vocal channel
-        // Support both relative asset paths and absolute local file paths
         val uriString = if (vocalPath.startsWith("/")) "file://$vocalPath" else "asset:///$vocalPath"
         val vocalMediaItem = MediaItem.fromUri(uriString)
         vocalPlayer.setMediaItem(vocalMediaItem)
@@ -186,10 +206,10 @@ class TimelineSyncManager(
     }
 
     /**
-     * Clean up resources and unhook listeners.
+     * Clean up resources, cancel messages, and unhook listeners.
      */
     fun release() {
-        syncJob?.cancel()
+        cancelAllMessages()
         vocalPlayer.release()
         scope.cancel()
     }
