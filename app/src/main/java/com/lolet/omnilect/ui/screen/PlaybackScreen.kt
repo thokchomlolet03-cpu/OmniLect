@@ -2,10 +2,13 @@ package com.lolet.omnilect.ui.screen
 
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -14,6 +17,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,10 +59,65 @@ fun PlaybackScreen(viewModel: PlaybackViewModel) {
                 ErrorStateLayout(message = state.message)
             }
             is PlaybackUiState.Success -> {
-                VideoPlayerSurface(player = state.player)
+                Box(modifier = Modifier.fillMaxSize()) {
+                    VideoPlayerSurface(player = state.player)
+                    VirtualTimelineOverlay(
+                        viewModel = viewModel,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                }
             }
         }
     }
+}
+
+/**
+ * Overlay for the virtual timeline controls (Seek Bar).
+ */
+@Composable
+private fun VirtualTimelineOverlay(
+    viewModel: PlaybackViewModel,
+    modifier: Modifier = Modifier
+) {
+    val virtualPos by viewModel.virtualPosition.collectAsStateWithLifecycle()
+    val virtualDuration by viewModel.virtualDuration.collectAsStateWithLifecycle()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.6f))
+            .padding(16.dp)
+    ) {
+        Slider(
+            value = virtualPos.toFloat(),
+            onValueChange = { viewModel.seekToVirtual(it.toLong()) },
+            valueRange = 0f..virtualDuration.toFloat().coerceAtLeast(1f),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = formatMillis(virtualPos),
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = formatMillis(virtualDuration),
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium
+            )
+        }
+    }
+}
+
+private fun formatMillis(ms: Long): String {
+    val totalSeconds = ms / 1000
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return "%02d:%02d".format(minutes, seconds)
 }
 
 /**
@@ -86,9 +145,8 @@ private fun VideoPlayerSurface(player: ExoPlayer) {
                 )
                 this.player = player
                 // Configure PlayerView for our elastic player paradigm
-                useController = true 
-                setShowNextButton(false)
-                setShowPreviousButton(false)
+                // Disable default controller since we use our VirtualTimelineOverlay
+                useController = false
             }
         },
         modifier = Modifier.fillMaxSize(),

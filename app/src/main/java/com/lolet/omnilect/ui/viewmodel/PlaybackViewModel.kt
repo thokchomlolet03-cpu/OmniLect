@@ -8,9 +8,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.lolet.omnilect.data.model.MediaComposition
 import com.lolet.omnilect.data.repository.CompositionRepository
 import com.lolet.omnilect.playback.TimelineSyncManager
+import com.lolet.omnilect.playback.VirtualTimelineMapper
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -38,14 +41,19 @@ class PlaybackViewModel(
     
     // Engine for elastic timeline synchronization
     private var syncManager: TimelineSyncManager? = null
+    
+    // Mapper for virtual vs physical timeline
+    private var timelineMapper: VirtualTimelineMapper? = null
 
     // Backing property for UI state
     private val _uiState = MutableStateFlow<PlaybackUiState>(PlaybackUiState.Loading)
-    
-    /**
-     * Read-only StateFlow representing the current playback UI state.
-     */
     val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
+    
+    private val _virtualPosition = MutableStateFlow(0L)
+    val virtualPosition: StateFlow<Long> = _virtualPosition.asStateFlow()
+    
+    private val _virtualDuration = MutableStateFlow(0L)
+    val virtualDuration: StateFlow<Long> = _virtualDuration.asStateFlow()
 
     init {
         loadComposition()
@@ -85,7 +93,38 @@ class PlaybackViewModel(
         // Initialize the elastic timeline synchronization engine
         syncManager = TimelineSyncManager(appContext, player, composition)
         
+        // Initialize timeline mapping
+        val mapper = VirtualTimelineMapper(composition)
+        timelineMapper = mapper
+        _virtualDuration.value = mapper.getTotalVirtualDuration()
+        
+        startPositionPolling()
+        
         _uiState.value = PlaybackUiState.Success(composition, player)
+    }
+
+    private fun startPositionPolling() {
+        viewModelScope.launch {
+            while (isActive) {
+                exoPlayer?.let { player ->
+                    timelineMapper?.let { mapper ->
+                        _virtualPosition.value = mapper.getVirtualPosition(player.currentPosition)
+                    }
+                }
+                delay(500) // Poll every half second for UI
+            }
+        }
+    }
+
+    /**
+     * Maps a virtual UI seek position back to physical ExoPlayer time.
+     */
+    fun seekToVirtual(virtualPositionMs: Long) {
+        timelineMapper?.let { mapper ->
+            val physicalPos = mapper.getPhysicalPosition(virtualPositionMs)
+            exoPlayer?.seekTo(physicalPos)
+            syncManager?.resetSync()
+        }
     }
 
     /**

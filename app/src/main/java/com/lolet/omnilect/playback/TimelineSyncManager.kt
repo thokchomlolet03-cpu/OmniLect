@@ -119,27 +119,54 @@ class TimelineSyncManager(
     }
 
     /**
+     * Resets the sync state, typically after a user-initiated seek.
+     */
+    fun resetSync() {
+        lastTriggeredSegmentIndex = -1
+        vocalPlayer.stop()
+        videoPlayer.setPlaybackSpeed(1.0f)
+        fadeVideoVolume(1.0f, 0)
+    }
+
+    /**
      * Logic to handle segment boundaries and elastic player directives.
      */
     private fun syncTimeline(position: Long) {
         val segments = composition.compositionPlaylist
         
-        // Find if we are at the boundary of a segment
         for (index in segments.indices) {
             val segment = segments[index]
             val bounds = segment.physicalMediaBounds
             
-            // Check if we reached the end boundary of a segment and haven't triggered it yet
+            // 1. Handle START boundaries for parallel playback (NORMAL_SYNC, PAD_EMPTY)
+            if (index != lastTriggeredSegmentIndex && position >= bounds.startMs && position < bounds.startMs + 100) {
+                val action = segment.elasticPlayerDirectives.timelineAction
+                if (action == "NORMAL_SYNC" || action == "PAD_EMPTY") {
+                    lastTriggeredSegmentIndex = index
+                    currentSegmentEffects = segment.parametricVocalAudioEffects
+                    playParallelVocal(segment.vocalAssetLocalPath)
+                }
+            }
+
+            // 2. Handle END boundaries for FREEZE_HOLD
             if (index != lastTriggeredSegmentIndex && position >= bounds.endMs && position < bounds.endMs + 100) {
-                
                 if (segment.elasticPlayerDirectives.timelineAction == "FREEZE_HOLD") {
                     lastTriggeredSegmentIndex = index
-                    // Capture effects for the listener to use during ducking
                     currentSegmentEffects = segment.parametricVocalAudioEffects
                     handleFreezeHold(segment.vocalAssetLocalPath)
                 }
             }
         }
+    }
+
+    /**
+     * Plays vocal audio in parallel with the video without pausing it.
+     */
+    private fun playParallelVocal(vocalPath: String) {
+        val uriString = if (vocalPath.startsWith("/")) "file://$vocalPath" else "asset:///$vocalPath"
+        vocalPlayer.setMediaItem(MediaItem.fromUri(uriString))
+        vocalPlayer.prepare()
+        vocalPlayer.play()
     }
 
     /**
